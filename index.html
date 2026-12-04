@@ -852,7 +852,15 @@ function refreshZhVoices() {
 }
 
 function resolveVoice(role) {
-  if (!cachedZhVoices.length) refreshZhVoices();
+  if (!cachedZhVoices.length) {
+    try {
+      if ("speechSynthesis" in window) {
+        const all = speechSynthesis.getVoices() || [];
+        cachedZhVoices = all.filter(v => /zh|cmn|chinese|mandarin|普通话/i.test(v.lang + " " + v.name))
+          .sort((a, b) => rankZhVoice(b) - rankZhVoice(a));
+      }
+    } catch (_) {}
+  }
   if (!cachedZhVoices.length) return null;
   const pref = role === "b" ? savedVoices.b : savedVoices.a;
   if (pref && pref !== "auto") {
