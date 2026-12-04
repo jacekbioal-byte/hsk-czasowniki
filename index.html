@@ -148,13 +148,19 @@
           </div>
         </div>
 
-        <!-- Audio Speed Segmented Control + Today Counter -->
-        <div class="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
-          <div class="flex items-center gap-1 bg-[var(--background)] border border-[var(--border)] rounded-xl p-1 text-xs">
-            <span class="px-2 text-[var(--muted-foreground)] hidden sm:inline">Tempo</span>
-            <button data-rate="0.7" class="rate-btn px-2.5 py-1 rounded-lg font-medium transition-colors">0.7x</button>
-            <button data-rate="0.85" class="rate-btn px-2.5 py-1 rounded-lg font-medium transition-colors">0.85x</button>
-            <button data-rate="1.0" class="rate-btn px-2.5 py-1 rounded-lg font-medium transition-colors">1.0x</button>
+        <!-- Audio Speed, Voice Selector & Today Counter -->
+        <div class="flex flex-col items-stretch sm:items-end justify-between gap-2 shrink-0">
+          <div class="flex items-center gap-1.5 flex-wrap justify-end">
+            <div class="flex items-center gap-1 bg-[var(--background)] border border-[var(--border)] rounded-xl p-1 text-xs">
+              <span class="px-1.5 text-[var(--muted-foreground)] hidden sm:inline">Tempo</span>
+              <button data-rate="0.7" class="rate-btn px-2 py-1 rounded-lg font-medium transition-colors">0.7x</button>
+              <button data-rate="0.85" class="rate-btn px-2 py-1 rounded-lg font-medium transition-colors">0.85x</button>
+              <button data-rate="1.0" class="rate-btn px-2 py-1 rounded-lg font-medium transition-colors">1.0x</button>
+            </div>
+            <button id="voiceDrawerBtn" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] text-xs font-medium transition-colors" title="Wybierz głos lektora A i B">
+              <svg class="w-3.5 h-3.5 text-[var(--primary)]" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+              <span id="voiceBtnLabel" class="max-w-[120px] truncate">Lektor: Auto</span>
+            </button>
           </div>
           <div class="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
             <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)]">
@@ -165,6 +171,27 @@
             <button id="themeToggleBtn" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] font-medium transition-colors" title="Przełącz motyw jasny/ciemny">🌓 Motyw</button>
           </div>
         </div>
+      </div>
+
+      <!-- Collapsible Voice Settings Drawer -->
+      <div id="voicePanel" class="hidden mt-3 pt-3 border-t border-[var(--border)]/80 space-y-2.5 text-xs">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <label class="flex flex-col gap-1">
+            <span class="text-[var(--muted-foreground)] font-medium">Lektor A (słowa i pytania)</span>
+            <div class="flex gap-1.5">
+              <select id="voiceSelectA" class="flex-1 min-w-0 bg-[var(--background)] border border-[var(--border)] rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:border-[var(--primary)]"></select>
+              <button id="testVoiceA" type="button" class="px-2.5 py-1.5 rounded-xl bg-[var(--secondary)] text-[var(--secondary-foreground)] font-semibold hover:opacity-85 shrink-0" title="Przetestuj głos A">▶ Test</button>
+            </div>
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-[var(--muted-foreground)] font-medium">Lektor B (odpowiedzi w dialogach)</span>
+            <div class="flex gap-1.5">
+              <select id="voiceSelectB" class="flex-1 min-w-0 bg-[var(--background)] border border-[var(--border)] rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--foreground)] focus:outline-none focus:border-[var(--primary)]"></select>
+              <button id="testVoiceB" type="button" class="px-2.5 py-1.5 rounded-xl bg-[var(--secondary)] text-[var(--secondary-foreground)] font-semibold hover:opacity-85 shrink-0" title="Przetestuj głos B">▶ Test</button>
+            </div>
+          </label>
+        </div>
+        <div id="voiceQualityTip" class="text-xs text-[var(--muted-foreground)] flex items-center justify-between gap-2 flex-wrap"></div>
       </div>
     </header>
 
@@ -739,26 +766,140 @@ function colorizePinyin(py) {
   }).join("");
 }
 
-// === TTS (sandbox-safe) ===
-function pickZhVoice() {
-  try {
-    if (!("speechSynthesis" in window)) return null;
-    const vs = speechSynthesis.getVoices().filter(v => /zh|cmn|chinese/i.test(v.lang + " " + v.name));
-    return vs.find(v => /zh[-_]CN|Xiaoxiao|Huihui|Yaoyao|Ting-?Ting|Google.*普通话/i.test(v.lang + " " + v.name)) || vs[0] || null;
-  } catch (_) { return null; }
+// === TTS ENGINE (Neural priority + separate A/B dialogue voices) ===
+const LS_VOICES = "hsk13_verbs_voices_v1";
+let savedVoices = storeGetJSON(LS_VOICES, { a: "auto", b: "auto" });
+let cachedZhVoices = [];
+
+function rankZhVoice(v) {
+  const s = (v.name + " " + v.lang).toLowerCase();
+  let score = 0;
+  // Prefer Mandarin Mainland (zh-CN / cmn) over Cantonese (zh-HK / yue)
+  if (/zh[-_]cn|cmn|普通话|mandarin/.test(s)) score += 30;
+  else if (/zh[-_]tw/.test(s)) score += 18;
+  else if (/zh[-_]hk|yue|cantonese|粵/.test(s)) score -= 25;
+
+  // Tier 1: Cloud Neural / Natural voices (Edge Xiaoxiao/Yunxi/Xiaoyi/Yunjian/Yunyang)
+  if (/online|natural|neural/.test(s)) score += 90;
+  if (/xiaoxiao/.test(s)) score += 20;
+  else if (/yunxi|xiaoyi|yunjian|yunyang|xiaochen|xiaohan/.test(s)) score += 16;
+
+  // Tier 2: Google Cloud Mandarin
+  if (/google.*普通话|google.*zh/.test(s)) score += 75;
+
+  // Tier 3: Apple Enhanced/Premium & modern Mandarin voices
+  if (/premium|enhanced/.test(s)) score += 60;
+  if (/ting-?ting|lili|shanshan|meijia/.test(s)) score += 45;
+
+  // Penalize legacy robotic Windows SAPI local voices when better options exist
+  if (/huihui|yaoyao|kangkang/.test(s) && !/online|natural|neural/.test(s)) score -= 10;
+
+  return score;
 }
 
-function speak(text) {
+function isMaleZhVoice(v) {
+  return /yunxi|yunjian|yunyang|yunze|kangkang|male|man|男/i.test(v.name);
+}
+
+function voiceBadgeText(v) {
+  const s = (v.name + " " + v.lang).toLowerCase();
+  if (/online|natural|neural/.test(s)) return "★ Neural";
+  if (/google/.test(s)) return "★ Google";
+  if (/premium|enhanced/.test(s)) return "★ Premium";
+  return "Lokalny";
+}
+
+function refreshZhVoices() {
+  try {
+    if (!("speechSynthesis" in window)) return;
+    const all = speechSynthesis.getVoices() || [];
+    const zh = all.filter(v => /zh|cmn|chinese|mandarin|普通话/i.test(v.lang + " " + v.name));
+    zh.sort((a, b) => rankZhVoice(b) - rankZhVoice(a));
+    cachedZhVoices = zh;
+    renderVoiceSelectors();
+  } catch (_) {}
+}
+
+function resolveVoice(role) {
+  if (!cachedZhVoices.length) refreshZhVoices();
+  if (!cachedZhVoices.length) return null;
+  const pref = role === "b" ? savedVoices.b : savedVoices.a;
+  if (pref && pref !== "auto") {
+    const exact = cachedZhVoices.find(v => v.name === pref);
+    if (exact) return exact;
+  }
+  const voiceA = cachedZhVoices[0];
+  if (role !== "b") return voiceA;
+  // For Voice B in auto mode: pick a contrasting voice (prefer male neural if A is female, or #2 Mandarin)
+  const aMale = isMaleZhVoice(voiceA);
+  const contrast = cachedZhVoices.find(v => v.name !== voiceA.name && isMaleZhVoice(v) !== aMale && rankZhVoice(v) >= 20)
+    || cachedZhVoices.find(v => v.name !== voiceA.name && rankZhVoice(v) >= 20)
+    || voiceA;
+  return contrast;
+}
+
+function shortVoiceName(name) {
+  return (name || "Auto")
+    .replace(/^Microsoft\s+/i, "")
+    .replace(/\s+Online\s*\(Natural\)\s*-\s*Chinese.*$/i, " ★")
+    .replace(/\s*-\s*Chinese.*$/i, "")
+    .replace(/\s*\(Mainland.*?\)/i, "")
+    .trim();
+}
+
+function renderVoiceSelectors() {
+  const selA = document.getElementById("voiceSelectA");
+  const selB = document.getElementById("voiceSelectB");
+  const lbl = document.getElementById("voiceBtnLabel");
+  const tip = document.getElementById("voiceQualityTip");
+  if (!selA || !selB) return;
+
+  const autoA = cachedZhVoices[0];
+  const autoB = resolveVoice("b");
+  const optsA = [`<option value="auto">Auto (${autoA ? shortVoiceName(autoA.name) : "domyślny"})</option>`]
+    .concat(cachedZhVoices.map(v => `<option value="${v.name.replace(/"/g, "&quot;")}">${shortVoiceName(v.name)} [${voiceBadgeText(v)}]</option>`));
+  const optsB = [`<option value="auto">Auto — inny głos (${autoB ? shortVoiceName(autoB.name) : "domyślny"})</option>`]
+    .concat(cachedZhVoices.map(v => `<option value="${v.name.replace(/"/g, "&quot;")}">${shortVoiceName(v.name)} [${voiceBadgeText(v)}]</option>`));
+
+  selA.innerHTML = optsA.join("");
+  selB.innerHTML = optsB.join("");
+  selA.value = savedVoices.a || "auto";
+  selB.value = savedVoices.b || "auto";
+
+  const activeA = resolveVoice("a");
+  if (lbl) lbl.textContent = activeA ? shortVoiceName(activeA.name) : "Lektor: Auto";
+
+  if (tip) {
+    const hasNeural = cachedZhVoices.some(v => /online|natural|neural|google|premium|enhanced/i.test(v.name));
+    if (hasNeural) {
+      tip.innerHTML = `<span class="text-[var(--success)] font-medium">✓ Wykryto naturalny głos lektora (${cachedZhVoices.length} głosów ZH w tej przeglądarce).</span>`;
+    } else if (cachedZhVoices.length) {
+      tip.innerHTML = `<span>Wykryto tylko podstawowe głosy systemowe. <strong>Tip:</strong> otwórz tę stronę w <strong>Microsoft Edge</strong>, aby dostać darmowe głosy neuralne (<em>Xiaoxiao</em> i <em>Yunxi</em>) brzmiące jak native speakerzy.</span>`;
+    } else {
+      tip.innerHTML = `<span>Ładowanie listy głosów chińskich przeglądarki...</span>`;
+    }
+  }
+}
+
+function speak(text, role, onDone) {
   try {
     if (!("speechSynthesis" in window)) return;
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "zh-CN";
     u.rate = ttsRate || 0.85;
-    const v = pickZhVoice();
-    if (v) u.voice = v;
+    const v = resolveVoice(role || "a");
+    if (v) { u.voice = v; u.lang = v.lang || "zh-CN"; }
+    if (typeof onDone === "function") u.onend = onDone;
     speechSynthesis.speak(u);
   } catch (_) {}
+}
+
+function speakDialog(textA, textB) {
+  if (!textB) { speak(textA, "a"); return; }
+  speak(textA, "a", () => {
+    setTimeout(() => speak(textB, "b"), 300);
+  });
 }
 
 function renderRateButtons() {
@@ -1012,7 +1153,7 @@ function renderSrs() {
                Przykład z Twoich kart (${(srsExIdx % v.cards.length) + 1}/${v.cards.length})
              </span>
              <div class="flex items-center gap-1.5">
-               <button onclick="speak('${card[0]} ${card[3] || ""}')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] font-semibold hover:bg-[var(--primary)]/20">
+               <button onclick="speakDialog('${card[0]}','${card[3] || ""}')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--primary)]/12 text-[var(--primary)] font-semibold hover:bg-[var(--primary)]/20">
                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
                  Czytaj
                </button>
@@ -1032,7 +1173,7 @@ function renderSrs() {
 
            ${card[3] ? `
              <div class="pt-2 border-t border-[var(--border)]/60 space-y-1">
-               <div class="zh-font text-lg sm:text-xl leading-relaxed cursor-pointer hover:text-[var(--primary)]" onclick="speak('${card[3]}')">
+               <div class="zh-font text-lg sm:text-xl leading-relaxed cursor-pointer hover:text-[var(--primary)]" onclick="speak('${card[3]}','b')">
                  <span class="text-xs font-bold text-[var(--success)] mr-1.5">B</span>${highlightVerb(card[3], v.w)}
                </div>
                <div class="text-xs font-medium">${colorizePinyin(card[4])}</div>
@@ -1315,7 +1456,7 @@ function renderQa() {
         ? `<div class="flex justify-end">
              <div class="w-full sm:w-auto bg-[var(--secondary)]/60 border border-dashed border-[var(--border)] rounded-2xl rounded-tr-sm p-4 text-center sm:text-right space-y-2.5">
                <div class="text-xs text-[var(--muted-foreground)]">Twoja kolej — odpowiedz na głos po chińsku używając <strong class="zh-font text-[var(--foreground)]">${v.w}</strong></div>
-               <button onclick="qaRevealed=true;renderQa();speak('${card[3]||card[0]}')" class="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-sm font-semibold hover:opacity-90">
+               <button onclick="qaRevealed=true;renderQa();speak('${card[3]||card[0]}','b')" class="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-[var(--primary)] text-[var(--primary-foreground)] text-sm font-semibold hover:opacity-90">
                  Pokaż wzorcową odpowiedź B
                </button>
              </div>
@@ -1324,13 +1465,13 @@ function renderQa() {
              <div class="flex-1 max-w-2xl bg-[var(--success)]/10 border border-[var(--success)]/40 rounded-2xl rounded-tr-sm p-4 space-y-1.5">
                <div class="flex items-center justify-between gap-2 text-xs">
                  <span class="font-semibold text-[var(--success)]">Wzorcowa odpowiedź B</span>
-                 <button onclick="speak('${card[3]}')" class="text-[var(--primary)] font-semibold hover:underline">Odsłuchaj B</button>
+                 <button onclick="speak('${card[3]}','b')" class="text-[var(--primary)] font-semibold hover:underline">Odsłuchaj B</button>
                </div>
-               <div class="zh-font text-xl sm:text-2xl leading-relaxed cursor-pointer" onclick="speak('${card[3]}')">${highlightVerb(card[3], v.w)}</div>
+               <div class="zh-font text-xl sm:text-2xl leading-relaxed cursor-pointer" onclick="speak('${card[3]}','b')">${highlightVerb(card[3], v.w)}</div>
                <div class="text-xs sm:text-sm font-medium">${colorizePinyin(card[4])}</div>
                <div class="text-xs text-[var(--muted-foreground)]">${card[5]}</div>
              </div>
-             <button onclick="speak('${card[3]}')" class="w-10 h-10 rounded-2xl bg-[var(--success)] text-[var(--primary-foreground)] flex items-center justify-center shrink-0 shadow-sm hover:opacity-90" title="Odtwórz odpowiedź B">
+             <button onclick="speak('${card[3]}','b')" class="w-10 h-10 rounded-2xl bg-[var(--success)] text-[var(--primary-foreground)] flex items-center justify-center shrink-0 shadow-sm hover:opacity-90" title="Odtwórz odpowiedź B">
                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
              </button>
            </div>
@@ -1600,8 +1741,34 @@ document.getElementById("importProgressInput").addEventListener("change", e => {
   e.target.value = "";
 });
 
+// Voice drawer & selector events
+document.getElementById("voiceDrawerBtn").addEventListener("click", () => {
+  refreshZhVoices();
+  document.getElementById("voicePanel").classList.toggle("hidden");
+});
+document.getElementById("voiceSelectA").addEventListener("change", e => {
+  savedVoices.a = e.target.value;
+  storeSet(LS_VOICES, JSON.stringify(savedVoices));
+  renderVoiceSelectors();
+  speak("你好，我是你的中文老师。", "a");
+});
+document.getElementById("voiceSelectB").addEventListener("change", e => {
+  savedVoices.b = e.target.value;
+  storeSet(LS_VOICES, JSON.stringify(savedVoices));
+  renderVoiceSelectors();
+  speak("太好了，我们开始练习吧！", "b");
+});
+document.getElementById("testVoiceA").addEventListener("click", () => speak("你今天想学习什么？", "a"));
+document.getElementById("testVoiceB").addEventListener("click", () => speak("我想复习一百二十个动词。", "b"));
+
 // Init
-try { if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => {}; } catch (_) {}
+try {
+  if ("speechSynthesis" in window) {
+    speechSynthesis.onvoiceschanged = refreshZhVoices;
+    refreshZhVoices();
+    setTimeout(refreshZhVoices, 400);
+  }
+} catch (_) {}
 // Restore saved checkboxes, scope, and cloze counters
 if (prefs.srsShowPyFront !== undefined) document.getElementById("srsShowPyFront").checked = !!prefs.srsShowPyFront;
 if (prefs.clozePyHint !== undefined) document.getElementById("clozePyHint").checked = !!prefs.clozePyHint;
