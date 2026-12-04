@@ -161,6 +161,7 @@
               <span class="w-2 h-2 rounded-full bg-[var(--primary)]"></span>
               Dziś: <strong id="hdrToday" class="text-[var(--foreground)] tabular-nums">0</strong> powt.
             </span>
+            <span id="saveIndicator" class="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--success)]/12 text-[var(--success)] font-medium transition-opacity" title="Postęp zapisuje się automatycznie w pamięci przeglądarki na tym urządzeniu">✓ Zapis lokalny</span>
             <button id="themeToggleBtn" class="px-2.5 py-1 rounded-lg bg-[var(--background)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] font-medium transition-colors" title="Przełącz motyw jasny/ciemny">🌓 Motyw</button>
           </div>
         </div>
@@ -616,19 +617,46 @@ function storeGetJSON(key, fallback) {
   try { return JSON.parse(storeGet(key, "")); } catch (_) { return fallback; }
 }
 
-// === STATE ===
+// === STATE (fully persisted on this device) ===
 const LS_SRS = "hsk13_verbs_srs_v1";
 const LS_PLAN = "hsk13_verbs_plan_v1";
 const LS_RATE = "hsk13_verbs_rate_v1";
 const LS_TODAY = "hsk13_verbs_today_v1";
+const LS_PREFS = "hsk13_verbs_prefs_v1";
+const LS_CLOZE = "hsk13_verbs_cloze_v1";
 
 let srs = storeGetJSON(LS_SRS, {});
 let planDone = storeGetJSON(LS_PLAN, {});
+let prefs = storeGetJSON(LS_PREFS, {});
+let clozeSaved = storeGetJSON(LS_CLOZE, { score: 0, total: 0, streak: 0 });
 let ttsRate = parseFloat(storeGet(LS_RATE, "0.85")) || 0.85;
-let activeTab = "srs";
-let scopeVal = "due";
+let activeTab = prefs.activeTab || "srs";
+let scopeVal = prefs.scopeVal || "due";
 let customWords = null;
 let customLabel = "";
+
+function flashSaved() {
+  const el = document.getElementById("saveIndicator");
+  if (!el) return;
+  el.textContent = "✓ Zapisano";
+  el.style.opacity = "1";
+  clearTimeout(flashSaved._t);
+  flashSaved._t = setTimeout(() => { el.textContent = "✓ Zapis lokalny"; }, 1400);
+}
+
+function savePrefs() {
+  prefs = {
+    activeTab,
+    scopeVal,
+    srsDir,
+    srsShowPyFront: !!document.getElementById("srsShowPyFront").checked,
+    clozePyHint: !!document.getElementById("clozePyHint").checked,
+    clozeEnHint: !!document.getElementById("clozeEnHint").checked,
+    qaBlindMode: !!document.getElementById("qaBlindMode").checked,
+    qaShowPy: !!document.getElementById("qaShowPy").checked
+  };
+  storeSet(LS_PREFS, JSON.stringify(prefs));
+}
 
 // Daily counter
 function getTodayKey() { return new Date().toISOString().slice(0, 10); }
@@ -644,25 +672,25 @@ function bumpTodayCount() {
 }
 
 // SRS state
-let srsDir = "zh-pl";
+let srsDir = prefs.srsDir || "zh-pl";
 let srsQueue = [];
 let srsIdx = 0;
 let srsRevealed = false;
 let srsExIdx = 0;
 
-// Cloze state
+// Cloze state (restored from device storage)
 let clozeCurrent = null;
 let clozeAnswered = false;
-let clozeScore = 0;
-let clozeTotal = 0;
-let clozeStreak = 0;
+let clozeScore = clozeSaved.score || 0;
+let clozeTotal = clozeSaved.total || 0;
+let clozeStreak = clozeSaved.streak || 0;
 
 // QA state
 let qaCurrent = null;
 let qaRevealed = false;
 
 const DAY_MS = 86400000;
-const INTERVALS = [0, 1, 3, 7, 14];
+const INTERVALS = [0, 0, 1, 3, 14];
 
 function getVerbState(w) {
   return srs[w] || { box: 0, due: 0, seen: 0, ok: 0 };
@@ -672,13 +700,17 @@ function updateVerbState(w, rating) {
   const st = getVerbState(w);
   st.seen = (st.seen || 0) + 1;
   if (rating === 0) {
+    // Nie pamiętam -> Box 1 (do powtórki od razu)
     st.box = 1;
     st.due = Date.now() + 60000;
   } else if (rating === 1) {
-    st.box = Math.max(1, Math.min(2, st.box || 1));
-    st.due = Date.now() + INTERVALS[st.box] * DAY_MS;
+    // Trudne -> Box 2 (utrwalane, za 1 dzień)
+    st.box = 2;
+    st.due = Date.now() + INTERVALS[2] * DAY_MS;
   } else {
-    st.box = Math.min(4, (st.box || 0) + 1);
+    // Znam -> z Nowego (0) od razu na Box 3 (3 dni), z Box 1->2, Box 2->3, Box 3->4 (Opanowane)
+    if (st.box === 0) st.box = 3;
+    else st.box = Math.min(4, st.box + 1);
     st.ok = (st.ok || 0) + 1;
     st.due = Date.now() + INTERVALS[st.box] * DAY_MS;
   }
@@ -686,6 +718,7 @@ function updateVerbState(w, rating) {
   storeSet(LS_SRS, JSON.stringify(srs));
   bumpTodayCount();
   updateHeaderStats();
+  flashSaved();
 }
 
 // === PINYIN TONE COLORIZER ===
@@ -803,6 +836,7 @@ function clearCustomScope() {
 }
 
 function onScopeChanged() {
+  savePrefs();
   renderQuickScopePills();
   const pool = getPool();
   document.getElementById("scopeCount").textContent = pool.length + " słów";
@@ -822,11 +856,12 @@ function updateHeaderStats() {
     else if (b <= 3) cMid++;
     else cDone++;
   });
-  document.getElementById("hdrMastered").textContent = cDone;
+  const cKnown = VERBS.filter(v => getVerbState(v.w).box >= 3).length;
+  document.getElementById("hdrMastered").textContent = cKnown;
   document.getElementById("hdrToday").textContent = getTodayCount();
   const circ = 169.65;
   const ring = document.getElementById("heroRing");
-  if (ring) ring.style.strokeDashoffset = circ * (1 - cDone / Math.max(1, VERBS.length));
+  if (ring) ring.style.strokeDashoffset = circ * (1 - cKnown / Math.max(1, VERBS.length));
 
   const elNew = document.getElementById("stNew");
   if (elNew) {
@@ -1165,6 +1200,7 @@ function answerCloze(w) {
     clozeStreak = 0;
     updateVerbState(clozeCurrent.target.w, 0);
   }
+  storeSet(LS_CLOZE, JSON.stringify({ score: clozeScore, total: clozeTotal, streak: clozeStreak }));
   document.getElementById("clozeScore").textContent = clozeScore;
   document.getElementById("clozeTotal").textContent = clozeTotal;
   const stEl = document.getElementById("clozeStreak");
@@ -1415,6 +1451,7 @@ function switchTab(tab) {
           : "text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--background)]/60");
   });
   document.getElementById("scopeBar").classList.toggle("hidden", tab === "traps" || tab === "plan");
+  savePrefs();
   if (tab === "plan") renderPlanAndProgress();
   if (tab === "srs") renderSrs();
   if (tab === "cloze" && !clozeCurrent) nextCloze();
@@ -1441,13 +1478,13 @@ document.getElementById("scopeSelect").addEventListener("change", e => {
   onScopeChanged();
 });
 document.getElementById("clearCustomScope").addEventListener("click", clearCustomScope);
-document.getElementById("dirZhPl").addEventListener("click", () => { srsDir = "zh-pl"; srsRevealed = false; renderSrs(); });
-document.getElementById("dirPlZh").addEventListener("click", () => { srsDir = "pl-zh"; srsRevealed = false; renderSrs(); });
-document.getElementById("srsShowPyFront").addEventListener("change", renderSrs);
-document.getElementById("clozePyHint").addEventListener("change", renderCloze);
-document.getElementById("clozeEnHint").addEventListener("change", renderCloze);
-document.getElementById("qaBlindMode").addEventListener("change", renderQa);
-document.getElementById("qaShowPy").addEventListener("change", renderQa);
+document.getElementById("dirZhPl").addEventListener("click", () => { srsDir = "zh-pl"; srsRevealed = false; savePrefs(); renderSrs(); });
+document.getElementById("dirPlZh").addEventListener("click", () => { srsDir = "pl-zh"; srsRevealed = false; savePrefs(); renderSrs(); });
+document.getElementById("srsShowPyFront").addEventListener("change", () => { savePrefs(); renderSrs(); });
+document.getElementById("clozePyHint").addEventListener("change", () => { savePrefs(); renderCloze(); });
+document.getElementById("clozeEnHint").addEventListener("change", () => { savePrefs(); renderCloze(); });
+document.getElementById("qaBlindMode").addEventListener("change", () => { savePrefs(); renderQa(); });
+document.getElementById("qaShowPy").addEventListener("change", () => { savePrefs(); renderQa(); });
 document.getElementById("qaNextBtnTop").addEventListener("click", nextQa);
 document.getElementById("tableSearch").addEventListener("input", renderVerbTable);
 
@@ -1474,6 +1511,11 @@ document.getElementById("resetProgressBtn").addEventListener("click", function()
   storeDel(LS_SRS);
   storeDel(LS_PLAN);
   storeDel(LS_TODAY);
+  storeDel(LS_CLOZE);
+  clozeScore = 0; clozeTotal = 0; clozeStreak = 0;
+  document.getElementById("clozeScore").textContent = "0";
+  document.getElementById("clozeTotal").textContent = "0";
+  document.getElementById("clozeStreak").classList.add("hidden");
   renderPlanAndProgress();
   onScopeChanged();
 });
@@ -1560,11 +1602,26 @@ document.getElementById("importProgressInput").addEventListener("change", e => {
 
 // Init
 try { if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => {}; } catch (_) {}
+// Restore saved checkboxes, scope, and cloze counters
+if (prefs.srsShowPyFront !== undefined) document.getElementById("srsShowPyFront").checked = !!prefs.srsShowPyFront;
+if (prefs.clozePyHint !== undefined) document.getElementById("clozePyHint").checked = !!prefs.clozePyHint;
+if (prefs.clozeEnHint !== undefined) document.getElementById("clozeEnHint").checked = !!prefs.clozeEnHint;
+if (prefs.qaBlindMode !== undefined) document.getElementById("qaBlindMode").checked = !!prefs.qaBlindMode;
+if (prefs.qaShowPy !== undefined) document.getElementById("qaShowPy").checked = !!prefs.qaShowPy;
+document.getElementById("scopeSelect").value = scopeVal;
+document.getElementById("clozeScore").textContent = clozeScore;
+document.getElementById("clozeTotal").textContent = clozeTotal;
+if (clozeStreak >= 2) {
+  const stEl = document.getElementById("clozeStreak");
+  stEl.textContent = "Seria: " + clozeStreak;
+  stEl.classList.remove("hidden");
+}
+
 renderRateButtons();
 renderTraps();
 updateHeaderStats();
 onScopeChanged();
-switchTab("srs");
+switchTab(["srs","cloze","traps","qa","plan"].includes(activeTab) ? activeTab : "srs");
 </script>
 </body>
 </html>
